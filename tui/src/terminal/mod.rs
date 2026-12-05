@@ -42,23 +42,27 @@ pub struct Size {
 }
 
 impl Terminal {
-    pub fn new(wake: UnixStream) -> io::Result<Self> {
-        let input = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
-        let output = BufWriter::new(input.try_clone()?);
-        let original = termios::tcgetattr(&input)?;
+    /// `input` is parsed before anything read from the terminal
+    pub fn new(wake: UnixStream, input: &[u8]) -> io::Result<Self> {
+        let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+        let output = BufWriter::new(tty.try_clone()?);
+        let original = termios::tcgetattr(&tty)?;
         let (resize, writer) = UnixStream::pair()?;
         resize.set_nonblocking(true)?;
         let signal = signal_hook::low_level::pipe::register(signal_hook::consts::SIGWINCH, writer)?;
-        let poll = poll::Poll::new([input.as_fd(), resize.as_fd(), wake.as_fd()]);
+        let poll = poll::Poll::new([tty.as_fd(), resize.as_fd(), wake.as_fd()]);
+        let mut parser = Parser::default();
+        let mut events = VecDeque::new();
+        parse_into(&mut parser, &mut events, input);
         let mut terminal = Self {
-            input,
+            input: tty,
             output,
             original,
             resize,
             wake,
             signal,
-            parser: Parser::default(),
-            events: VecDeque::new(),
+            parser,
+            events,
             poll,
             active: false,
         };
@@ -140,7 +144,7 @@ impl Terminal {
                     Ok(0) => {
                         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "terminal closed"));
                     }
-                    Ok(_) => self.parser.parse(&bytes, |event| self.events.push_back(event)),
+                    Ok(_) => parse_into(&mut self.parser, &mut self.events, &bytes),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error),
                 }
@@ -161,6 +165,10 @@ impl Terminal {
         let restore = termios::tcsetattr(&self.input, OptionalActions::Now, &self.original);
         leave.and(flush).and(restore.map_err(Into::into))
     }
+}
+
+fn parse_into(parser: &mut Parser, events: &mut VecDeque<protocol::Event>, bytes: &[u8]) {
+    parser.parse(bytes, |event| events.push_back(event));
 }
 
 fn read_into<const N: usize>(fd: impl AsFd, bytes: &mut ArrayVec<u8, N>) -> io::Result<usize> {
@@ -246,5 +254,39 @@ mod poll {
             unsafe { select(self.nfds, Some(&mut self.readfds), None, None, timeout) }?;
             Ok(fds.map(|fd| FdSetIter::new(&self.readfds).any(|ready| ready == fd)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::parse_into;
+    use crate::protocol::{Event, KeyCode, Parser};
+
+    #[test]
+    fn input_given_at_start_parses_before_and_into_terminal_reads() {
+        let mut parser = Parser::default();
+        let mut events = VecDeque::new();
+        // the given input ends inside an escape sequence that the first read completes
+        parse_into(&mut parser, &mut events, b"a\x1b[A\x1b[1;5");
+        parse_into(&mut parser, &mut events, b"Bb");
+        let keys: Vec<_> = events
+            .into_iter()
+            .map(|event| match event {
+                Event::Text(character) => (KeyCode::Character(character), false),
+                Event::Key(key) => (key.code, key.modifiers.control),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (KeyCode::Character('a'), false),
+                (KeyCode::Up, false),
+                (KeyCode::Down, true),
+                (KeyCode::Character('b'), false),
+            ]
+        );
     }
 }

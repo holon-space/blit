@@ -82,10 +82,16 @@ where
     C: blit::Context<Scalar = i32> + AsMut<TuiContext>,
 {
     pub fn new() -> io::Result<Self> {
+        Self::with_input(&[])
+    }
+
+    /// like [`Session::new`], with bytes the terminal sent before the session opened,
+    /// such as keys read while querying it; they are parsed before anything read from the terminal
+    pub fn with_input(input: &[u8]) -> io::Result<Self> {
         let (wake, wake_writer) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         wake_writer.set_nonblocking(true)?;
-        let terminal = Terminal::new(wake)?;
+        let terminal = Terminal::new(wake, input)?;
         let config = renderer_config(terminal.size()?, RendererConfig::new())?;
         Ok(Self {
             terminal,
